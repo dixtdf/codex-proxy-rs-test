@@ -64,13 +64,11 @@ services:
 
 官方发布预发布版本时不会自动构建；需要时用手动运行指定该 tag。
 
-### 定时触发兜底
+### 定时触发
 
-2026-12-25 观察到 `schedule` 事件在 11:39–13:27 UTC 之间没有产生任何运行（小时、3 分钟和 5 分钟间隔均未触发，`push` 触发正常）。工作流保留每小时 `23` 分的 `schedule`，同时在 codex-proxy-rs 主机上加装 systemd 定时器 `codex-proxy-follow.timer`（每小时 `17` 分）调用 `workflow_dispatch`：
+跟版完全依赖 GitHub Actions 的 `schedule`（每小时 `23` 分），机制与 `dixtdf/sub2api-test` 相同：定时触发后先解析上游最新正式 Release，镜像已发布则直接结束，否则构建并推送。GitHub 会延迟或丢弃部分定时任务，同账号的 `sub2api-test`（每小时 `17` 分）实际每 4–8 小时才运行一次，因此新版本可能延后数小时才被跟随；需要立即跟版时用 Actions 页面的手动运行。
 
-- 脚本 `/usr/local/bin/codex-proxy-follow.sh`，单元 `/etc/systemd/system/codex-proxy-follow.service` 与 `/etc/systemd/system/codex-proxy-follow.timer`。
-- 令牌放在 `/etc/codex-proxy-follow/token`（权限 600）。需要 fine-grained PAT，只授予本仓库的 `Actions: Read and write`。
-- 未配置令牌时只写一条 journal 日志，不发任何请求；触发成功返回 HTTP 204。
+本仓库不创建 GitHub Release：部署时 `CPR_UPDATE_REPOSITORY` 指向本仓库，Release 会让 codex-proxy-rs 容器误判为有可用更新。
 
 ## 本地验证补丁
 
