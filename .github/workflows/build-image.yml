@@ -3,7 +3,7 @@ name: Release
 on:
   schedule:
     # 每小时检查一次官方最新正式 Release
-    - cron: "23 * * * *"
+    - cron: "*/3 * * * *"
   push:
     branches: [main]
     paths:
