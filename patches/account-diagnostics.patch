@@ -1,0 +1,458 @@
+diff --git a/backend/crates/gateway-admin/src/ports/provider.rs b/backend/crates/gateway-admin/src/ports/provider.rs
+index 7c4e41b88..97bcee3ef 100644
+--- a/backend/crates/gateway-admin/src/ports/provider.rs
++++ b/backend/crates/gateway-admin/src/ports/provider.rs
+@@ -374,6 +374,19 @@ pub trait ProviderAdmin: Send + Sync {
+         input_text: &str,
+     ) -> Result<Operation, ProviderAdminError>;
+ 
++    /// 生成账号级自定义诊断所需的 Provider-owned operation。
++    /// 默认复用普通连接测试，Provider 可以在需要时加入额外的协议字段。
++    async fn custom_diagnostic_operation(
++        &self,
++        upstream_model: &UpstreamModelId,
++        input_text: &str,
++        reasoning_effort: Option<&str>,
++    ) -> Result<Operation, ProviderAdminError> {
++        let _ = reasoning_effort;
++        self.connection_test_operation(upstream_model, input_text)
++            .await
++    }
++
+     /// 返回该 Provider 实际持有的 Dashboard 上游身份画像
+     fn dashboard_wire_profile(&self) -> Option<DashboardWireProfile>;
+ 
+diff --git a/backend/crates/gateway-admin/src/use_case/accounts/mod.rs b/backend/crates/gateway-admin/src/use_case/accounts/mod.rs
+index b7a36d5f0..890e8c912 100644
+--- a/backend/crates/gateway-admin/src/use_case/accounts/mod.rs
++++ b/backend/crates/gateway-admin/src/use_case/accounts/mod.rs
+@@ -11,7 +11,7 @@ use async_trait::async_trait;
+ use chrono::Utc;
+ use futures::StreamExt as _;
+ use gateway_core::{
+-    account::{ProviderAccountId, duty::ScheduleDuty},
++    account::{CredentialState, ProviderAccountId, duty::ScheduleDuty},
+     engine::probe::{AccountProbe, AccountProbeRequest, AccountProbeTarget},
+     routing::{ProviderKind, UpstreamModelId},
+     runtime::SnapshotControl,
+@@ -210,6 +210,17 @@ pub trait AccountsService: Send + Sync {
+         target: AccountProbeTarget,
+         upstream_model: UpstreamModelId,
+     ) -> Result<AccountConnectionTestEventStream, AdminError>;
++
++    async fn test_connection_with_prompt(
++        &self,
++        _target: AccountProbeTarget,
++        _upstream_model: UpstreamModelId,
++        _input_text: String,
++        _reasoning_effort: Option<String>,
++        _force: bool,
++    ) -> Result<AccountConnectionTestEventStream, AdminError> {
++        Err(AdminError::invalid("该服务不支持自定义账号诊断"))
++    }
+ }
+ 
+ pub(crate) struct DefaultAccountsService {
+@@ -1413,12 +1424,47 @@ impl AccountsService for DefaultAccountsService {
+         &self,
+         target: AccountProbeTarget,
+         upstream_model: UpstreamModelId,
++    ) -> Result<AccountConnectionTestEventStream, AdminError> {
++        self.test_connection_with_prompt(
++            target,
++            upstream_model,
++            CONNECTION_TEST_INPUT.to_owned(),
++            None,
++            true,
++        )
++        .await
++    }
++
++    async fn test_connection_with_prompt(
++        &self,
++        target: AccountProbeTarget,
++        upstream_model: UpstreamModelId,
++        input_text: String,
++        reasoning_effort: Option<String>,
++        force: bool,
+     ) -> Result<AccountConnectionTestEventStream, AdminError> {
+         let (stored, provider) = self.provider_for_account(target.account_id()).await?;
+         let account = stored.account;
++        let precheck_bypassed =
++            !account.enabled || !matches!(account.credential_state, CredentialState::Ready);
++        if precheck_bypassed {
++            if !force {
++                return Err(AdminError::invalid(if !account.enabled {
++                    "账号已禁用，诊断请求已拒绝"
++                } else {
++                    "账号凭据当前不可用，诊断请求已拒绝"
++                }));
++            }
++            tracing::warn!(
++                account_id = %target.account_id().as_str(),
++                model = %upstream_model.as_str(),
++                enabled = account.enabled,
++                "forced account diagnostic bypasses account prechecks"
++            );
++        }
+         let model = upstream_model.as_str().to_owned();
+         let operation = provider
+-            .connection_test_operation(&upstream_model, CONNECTION_TEST_INPUT)
++            .custom_diagnostic_operation(&upstream_model, &input_text, reasoning_effort.as_deref())
+             .await
+             .map_err(|error| map_provider_error(error, "provider connection test"))?;
+         let initial = vec![
+@@ -1427,7 +1473,7 @@ impl AccountsService for DefaultAccountsService {
+             },
+             AccountConnectionTestEvent::Request {
+                 model,
+-                input_text: CONNECTION_TEST_INPUT.to_owned(),
++                input_text,
+                 stream: true,
+                 store: false,
+             },
+diff --git a/backend/crates/gateway-api/src/admin/accounts/handlers.rs b/backend/crates/gateway-api/src/admin/accounts/handlers.rs
+index 9b0a139b6..a41fffa89 100644
+--- a/backend/crates/gateway-api/src/admin/accounts/handlers.rs
++++ b/backend/crates/gateway-api/src/admin/accounts/handlers.rs
+@@ -70,6 +70,10 @@ where
+             "/api/admin/accounts/connection-test",
+             get(test_account_connection::<S>),
+         )
++        .route(
++            "/api/admin/accounts/diagnostics",
++            post(test_account_diagnostic::<S>),
++        )
+         .route(
+             "/api/admin/accounts/oauth/start",
+             post(start_account_authorization::<S>),
+@@ -667,6 +671,37 @@ where
+     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+ }
+ 
++async fn test_account_diagnostic<S>(
++    _auth: AdminAuth,
++    State(state): State<S>,
++    AdminJson(request): AdminJson<AccountDiagnosticRequest>,
++) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AdminError>
++where
++    S: SessionState + Send + Sync,
++{
++    let time = crate::time::TimePresenter::new(state.admin_services().timezone());
++    let (account_id, upstream_model, prompt, reasoning_effort, force) =
++        request.into_command().map_err(map_wire_error)?;
++    let stream = state
++        .admin_services()
++        .accounts()
++        .test_connection_with_prompt(
++            AccountProbeTarget::ConnectionTest(account_id),
++            upstream_model,
++            prompt,
++            reasoning_effort,
++            force,
++        )
++        .await
++        .map_err(map_service_error)?
++        .map(move |event| {
++            let event = AccountConnectionTestEvent::from((event, time));
++            let data = serde_json::to_string(&event.data).unwrap_or_else(|_| "{}".to_owned());
++            Ok(Event::default().data(data))
++        });
++    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
++}
++
+ async fn account_reset_credit_automation<S>(
+     _auth: AdminAuth,
+     State(state): State<S>,
+diff --git a/backend/crates/gateway-api/src/admin/accounts/wire.rs b/backend/crates/gateway-api/src/admin/accounts/wire.rs
+index dc52eb6d1..8407d8484 100644
+--- a/backend/crates/gateway-api/src/admin/accounts/wire.rs
++++ b/backend/crates/gateway-api/src/admin/accounts/wire.rs
+@@ -733,6 +733,64 @@ pub struct AccountTestQuery {
+     pub model_id: String,
+ }
+ 
++/// 指定账号的自定义诊断请求。
++#[derive(Debug, Clone, Deserialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++pub struct AccountDiagnosticRequest {
++    pub account_id: String,
++    pub model_id: String,
++    pub test_type: String,
++    pub prompt: String,
++    pub reasoning_effort: Option<String>,
++    #[serde(default)]
++    pub force: bool,
++}
++
++impl AccountDiagnosticRequest {
++    pub fn into_command(
++        self,
++    ) -> Result<
++        (
++            ProviderAccountId,
++            UpstreamModelId,
++            String,
++            Option<String>,
++            bool,
++        ),
++        WireValidationError,
++    > {
++        require_account_id(&self.account_id, "accountId")?;
++        if self.model_id.trim().is_empty() || self.model_id.chars().any(char::is_control) {
++            return Err(WireValidationError::new("modelId"));
++        }
++        if !matches!(self.test_type.as_str(), "dubias" | "traceone" | "pelican") {
++            return Err(WireValidationError::new("testType"));
++        }
++        if self.prompt.trim().is_empty()
++            || self.prompt.len() > 64 * 1024
++            || self.prompt.chars().any(|ch| ch == '\0')
++        {
++            return Err(WireValidationError::new("prompt"));
++        }
++        if let Some(effort) = &self.reasoning_effort
++            && !matches!(
++                effort.as_str(),
++                "none" | "low" | "medium" | "high" | "xhigh"
++            )
++        {
++            return Err(WireValidationError::new("reasoningEffort"));
++        }
++        Ok((
++            ProviderAccountId::new(self.account_id)
++                .map_err(|_| WireValidationError::new("accountId"))?,
++            UpstreamModelId::new(self.model_id).map_err(|_| WireValidationError::new("modelId"))?,
++            self.prompt,
++            self.reasoning_effort,
++            self.force,
++        ))
++    }
++}
++
+ impl AccountTestQuery {
+     pub fn validate(&self) -> Result<(), WireValidationError> {
+         require_account_id(&self.account_id, "accountId")?;
+diff --git a/backend/crates/gateway-api/tests/admin/accounts/mod.rs b/backend/crates/gateway-api/tests/admin/accounts/mod.rs
+index 64e40fda6..ffec83d7c 100644
+--- a/backend/crates/gateway-api/tests/admin/accounts/mod.rs
++++ b/backend/crates/gateway-api/tests/admin/accounts/mod.rs
+@@ -587,10 +587,11 @@ mod actions {
+     };
+     use gateway_api::admin::accounts::{
+         AccountActionRequest, AccountConnectionTestEvent, AccountDeletionData,
+-        AccountDeletionRequest, AccountExportData, AccountExportQuery, AccountIdQuery,
+-        AccountImportData, AccountImportRequest, AccountMutationData, AccountRefreshRequest,
+-        AccountResetCreditConsumeRequest, AccountTestQuery, CompleteAccountAuthorizationRequest,
+-        StartAccountAuthorizationRequest, UpdateAccountRequest,
++        AccountDeletionRequest, AccountDiagnosticRequest, AccountExportData, AccountExportQuery,
++        AccountIdQuery, AccountImportData, AccountImportRequest, AccountMutationData,
++        AccountRefreshRequest, AccountResetCreditConsumeRequest, AccountTestQuery,
++        CompleteAccountAuthorizationRequest, StartAccountAuthorizationRequest,
++        UpdateAccountRequest,
+     };
+     use gateway_core::{
+         account::ProviderAccountId, engine::probe::AccountProbeErrorSource,
+@@ -651,6 +652,61 @@ mod actions {
+         );
+     }
+ 
++    #[test]
++    fn account_diagnostic_request_should_validate_type_prompt_and_reasoning() {
++        let request: AccountDiagnosticRequest = serde_json::from_value(json!({
++            "accountId": "acct_1",
++            "modelId": "gpt-5.4",
++            "testType": "traceone",
++            "prompt": "return the diagnostic payload",
++            "reasoningEffort": "high"
++        }))
++        .expect("decode diagnostic request");
++        let (account, model, prompt, effort, force) =
++            request.into_command().expect("valid diagnostic request");
++        assert_eq!(account.as_str(), "acct_1");
++        assert_eq!(model.as_str(), "gpt-5.4");
++        assert_eq!(prompt, "return the diagnostic payload");
++        assert_eq!(effort.as_deref(), Some("high"));
++        assert!(!force);
++
++        for value in [
++            json!({
++                "accountId": "acct_1",
++                "modelId": "gpt-5.4",
++                "testType": "unknown",
++                "prompt": "test"
++            }),
++            json!({
++                "accountId": "acct_1",
++                "modelId": "gpt-5.4",
++                "testType": "dubias",
++                "prompt": "test",
++                "reasoningEffort": "invalid"
++            }),
++            json!({
++                "accountId": "acct_1",
++                "modelId": "gpt-5.4",
++                "testType": "pelican",
++                "prompt": ""
++            }),
++        ] {
++            let request: AccountDiagnosticRequest =
++                serde_json::from_value(value).expect("decode diagnostic request");
++            assert!(request.into_command().is_err());
++        }
++
++        let oversized = AccountDiagnosticRequest {
++            account_id: "acct_1".to_owned(),
++            model_id: "gpt-5.4".to_owned(),
++            test_type: "dubias".to_owned(),
++            prompt: "x".repeat(64 * 1024 + 1),
++            reasoning_effort: None,
++            force: false,
++        };
++        assert!(oversized.into_command().is_err());
++    }
++
+     #[test]
+     fn reset_credit_consume_should_require_canonical_v4_idempotency_key() {
+         let valid: AccountResetCreditConsumeRequest = serde_json::from_value(json!({
+diff --git a/backend/crates/providers/openai/src/admin/provider.rs b/backend/crates/providers/openai/src/admin/provider.rs
+index f9993cb68..d8a752850 100644
+--- a/backend/crates/providers/openai/src/admin/provider.rs
++++ b/backend/crates/providers/openai/src/admin/provider.rs
+@@ -373,7 +373,16 @@ impl ProviderAdmin for OpenAiAdminProvider {
+         upstream_model: &UpstreamModelId,
+         input_text: &str,
+     ) -> Result<Operation, ProviderAdminError> {
+-        build_connection_test_operation(upstream_model, input_text)
++        build_connection_test_operation(upstream_model, input_text, None)
++    }
++
++    async fn custom_diagnostic_operation(
++        &self,
++        upstream_model: &UpstreamModelId,
++        input_text: &str,
++        reasoning_effort: Option<&str>,
++    ) -> Result<Operation, ProviderAdminError> {
++        build_connection_test_operation(upstream_model, input_text, reasoning_effort)
+     }
+ 
+     fn dashboard_wire_profile(&self) -> Option<DashboardWireProfile> {
+@@ -1127,6 +1136,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
+ fn build_connection_test_operation(
+     upstream_model: &UpstreamModelId,
+     input_text: &str,
++    reasoning_effort: Option<&str>,
+ ) -> Result<Operation, ProviderAdminError> {
+     let mut body = Map::new();
+     body.insert(
+@@ -1143,6 +1153,12 @@ fn build_connection_test_operation(
+     );
+     body.insert("stream".to_owned(), Value::Bool(true));
+     body.insert("store".to_owned(), Value::Bool(false));
++    if let Some(effort) = reasoning_effort {
++        body.insert(
++            "reasoning".to_owned(),
++            serde_json::json!({"effort": effort}),
++        );
++    }
+     let payload = ProtocolPayload::json_object(OPENAI_PROTOCOL, body)
+         .map_err(|_| provider_admin_error(ProviderAdminErrorKind::Invalid))?;
+     Ok(Operation::Generate(GenerateRequest::from_protocol_payload(
+diff --git a/backend/crates/providers/openai/tests/admin/provider.rs b/backend/crates/providers/openai/tests/admin/provider.rs
+index 731cd58f8..a90fbfc6c 100644
+--- a/backend/crates/providers/openai/tests/admin/provider.rs
++++ b/backend/crates/providers/openai/tests/admin/provider.rs
+@@ -1324,6 +1324,52 @@ async fn openai_admin_provider_projects_cached_quota_models_and_canonical_export
+         encoded.body().get("stream").and_then(Value::as_bool),
+         Some(true)
+     );
++    assert_eq!(
++        encoded.body().get("store").and_then(Value::as_bool),
++        Some(false)
++    );
++
++    let diagnostic = admin
++        .custom_diagnostic_operation(
++            &UpstreamModelId::new("gpt-5.4").expect("upstream model"),
++            "diagnostic prompt",
++            Some("high"),
++        )
++        .await
++        .expect("custom diagnostic operation");
++    let Operation::Generate(request) = diagnostic else {
++        panic!("custom diagnostic must be a generate operation");
++    };
++    let encoded = provider_openai::encode_generate_request(&request, "gpt-5.4", None)
++        .expect("custom OpenAI request");
++    assert_eq!(
++        encoded
++            .body()
++            .get("input")
++            .and_then(Value::as_array)
++            .and_then(|input| {
++                input
++                    .first()?
++                    .get("content")?
++                    .as_array()?
++                    .first()?
++                    .get("text")?
++                    .as_str()
++            }),
++        Some("diagnostic prompt")
++    );
++    assert_eq!(
++        encoded
++            .body()
++            .get("reasoning")
++            .and_then(|reasoning| reasoning.get("effort"))
++            .and_then(Value::as_str),
++        Some("high")
++    );
++    assert_eq!(
++        encoded.body().get("store").and_then(Value::as_bool),
++        Some(false)
++    );
+ 
+     let account_id = account.id().clone();
+     let quota = admin
+diff --git a/docs/api.md b/docs/api.md
+index a40e141f9..78732489a 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -1613,6 +1613,7 @@ config 返回 `{ name, plaintextKey }`，仅读取服务端会话绑定的当前
+ | `GET` | `/api/admin/accounts/models/catalog` | `accountId` | 读取指定账号的完整 Codex 原生模型目录，返回 `{ modelCount, observedAt, catalog }` |
+ | `POST` | `/api/admin/accounts/models/refresh` | `{ accountId }` | 强制拉取最新模型并覆盖缓存，响应结构与模型目录查询相同 |
+ | `GET` | `/api/admin/accounts/connection-test` | `accountId`、`modelId` | 通过 SSE 返回实时连接测试事件，不作为业务 Responses 用量记录 |
++| `POST` | `/api/admin/accounts/diagnostics` | `{ accountId, modelId, testType, prompt, reasoningEffort?, force? }` | 在指定账号上执行受控自定义诊断并通过 SSE 返回事件 |
+ | `POST` | `/api/admin/accounts/oauth/start` | `{ provider, name, accountId?, outboundProxyId? }` | 为支持登录的 Provider 创建 flow；`accountId` 表示重新授权 |
+ | `POST` | `/api/admin/accounts/oauth/complete` | `{ provider, flowId, callbackUrl, settings? }` | 消费 OAuth callback；首次授权可附带账号设置，重新授权保留原设置 |
+ 
+@@ -2045,6 +2046,28 @@ OAuth 等待回调期间允许修改代理。提交时若代理已删除、停
+ - Antigravity 的 `providerErrorCode` 取 Google ErrorInfo 的 `reason`，`providerErrorType` 取 Google 的 `status`。
+   `error` 优先展示可安全返回的上游消息，缺失时使用网关提示。验证链接不随连接测试返回
+ 
++### 账号自定义诊断 SSE
++
++`POST /api/admin/accounts/diagnostics` 只接受管理端鉴权，用于在指定账号上执行 Dubias、TraceOne 或鹈鹕智测提示词。
++请求体如下：
++
++```json
++{
++  "accountId": "acct_1",
++  "modelId": "gpt-5.4",
++  "testType": "traceone",
++  "prompt": "...",
++  "reasoningEffort": "high",
++  "force": false
++}
++```
++
++`testType` 只能是 `dubias`、`traceone` 或 `pelican`。`prompt` 必须为非空文本且不超过 64 KiB，
++`reasoningEffort` 可选值为 `none`、`low`、`medium`、`high` 或 `xhigh`。服务端把请求绑定到
++`accountId` 对应的 `AccountProbeTarget::ConnectionTest`，不会经过普通账号池，也不会失败后切换其他账号。
++默认拒绝禁用账号和凭据不可用账号。`force=true` 仅用于管理员主动排查此类账号，仍会消耗真实上游额度。
++OpenAI 请求保持 `stream=true` 和 `store=false`，响应沿用连接测试 SSE 事件格式。
++
+ ### 后台导入任务
+ 
+ 管理端通过后台任务导入账号，关闭页面不会取消执行。`submissionId` 为客户端生成的 UUID；同一管理员在任务记录

@@ -1,0 +1,194 @@
+name: Release
+
+on:
+  schedule:
+    # 每小时检查一次官方最新正式 Release
+    - cron: "23 * * * *"
+  push:
+    branches: [main]
+    paths:
+      - "patches/**"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "上游 tag（留空则使用最新正式 Release）"
+        required: false
+        default: ""
+      force:
+        description: "镜像已存在时仍然重建"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/dixtdf/codex-proxy-rs-test
+  UPSTREAM_REPO: zyycn/codex-proxy-rs
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout enhancements
+        uses: actions/checkout@v4
+
+      - name: Resolve upstream release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_REF}" ]; then
+            ref="${INPUT_REF}"
+          else
+            ref="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name)"
+          fi
+          case "${ref}" in
+            v[0-9]*|[0-9]*) ;;
+            *) echo "只支持上游版本 tag，收到: ${ref}" >&2; exit 1 ;;
+          esac
+          sha="$(git ls-remote "https://github.com/${UPSTREAM_REPO}.git" "refs/tags/${ref}^{}" | cut -f1)"
+          if [ -z "${sha}" ]; then
+            sha="$(git ls-remote "https://github.com/${UPSTREAM_REPO}.git" "refs/tags/${ref}" | cut -f1)"
+          fi
+          if [ -z "${sha}" ]; then
+            echo "上游不存在 tag: ${ref}" >&2
+            exit 1
+          fi
+          patch_sha="$(cat patches/*.patch | sha256sum | cut -c1-12)"
+          {
+            echo "ref=${ref}"
+            echo "sha=${sha}"
+            echo "version=${ref#v}"
+            echo "patch_sha=${patch_sha}"
+            echo "immutable=sha-$(echo "${sha}" | cut -c1-12)-p${patch_sha}"
+            echo "build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "${GITHUB_OUTPUT}"
+          {
+            echo "### 上游版本"
+            echo "- tag: \`${ref}\`"
+            echo "- commit: \`${sha}\`"
+            echo "- 补丁摘要: \`${patch_sha}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Checkout upstream source
+        uses: actions/checkout@v4
+        with:
+          repository: zyycn/codex-proxy-rs
+          ref: ${{ steps.upstream.outputs.sha }}
+          path: upstream
+          fetch-depth: 1
+
+      - name: Apply patch
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          git apply --check ../patches/account-diagnostics.patch
+          git apply ../patches/account-diagnostics.patch
+          git --no-pager diff --stat
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check published image
+        id: published
+        env:
+          IMMUTABLE: ${{ steps.upstream.outputs.immutable }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ "${FORCE}" != "true" ] && docker manifest inspect "${IMAGE}:${IMMUTABLE}" >/dev/null 2>&1; then
+            echo "exists=true" >> "${GITHUB_OUTPUT}"
+            echo "镜像 ${IMAGE}:${IMMUTABLE} 已存在，跳过验证和构建。" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "exists=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Cache cargo registry
+        if: steps.published.outputs.exists != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo-cache
+          key: cargo-${{ hashFiles('upstream/backend/Cargo.lock') }}
+          restore-keys: cargo-
+
+      - name: Verify patch
+        if: steps.published.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' upstream/backend/rust-toolchain.toml)"
+          if [ -z "${channel}" ]; then
+            echo "无法读取上游 rust-toolchain.toml 的 channel" >&2
+            exit 1
+          fi
+          mkdir -p "${HOME}/.cargo-cache"
+          docker run --rm \
+            -v "${PWD}/upstream/backend:/src" \
+            -v "${HOME}/.cargo-cache:/cargo" \
+            -w /src \
+            -e CARGO_HOME=/cargo \
+            -e CARGO_TARGET_DIR=/cargo/target \
+            -e CARGO_TERM_COLOR=never \
+            "rust:${channel}-bookworm" \
+            sh -lc 'set -e
+              rustup component add rustfmt >/dev/null
+              cargo fmt --check
+              cargo test --locked -p gateway-api --test main account_diagnostic_request_should_validate_type_prompt_and_reasoning
+              cargo test --locked -p provider-openai --test main openai_admin_provider_projects_cached_quota_models_and_canonical_export'
+
+      - name: Build and push image
+        if: steps.published.outputs.exists != 'true'
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: upstream
+          file: upstream/deploy/Dockerfile
+          target: runtime
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.upstream.outputs.version }}
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ steps.upstream.outputs.immutable }}
+          build-args: |
+            CPR_VERSION=${{ steps.upstream.outputs.version }}
+            CPR_GIT_SHA=${{ steps.upstream.outputs.sha }}
+            CPR_BUILD_TIME=${{ steps.upstream.outputs.build_time }}
+            CPR_BUILD_TYPE=custom
+          labels: |
+            org.opencontainers.image.source=https://github.com/dixtdf/codex-proxy-rs-test
+            org.opencontainers.image.revision=${{ steps.upstream.outputs.sha }}
+            org.opencontainers.image.version=${{ steps.upstream.outputs.version }}
+            io.dixtdf.patch=${{ steps.upstream.outputs.patch_sha }}
+
+      - name: Summarize
+        if: steps.published.outputs.exists != 'true'
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          VERSION: ${{ steps.upstream.outputs.version }}
+          IMMUTABLE: ${{ steps.upstream.outputs.immutable }}
+        run: |
+          {
+            echo "### 镜像已发布"
+            echo "- \`${IMAGE}:${VERSION}\`"
+            echo "- \`${IMAGE}:latest\`"
+            echo "- \`${IMAGE}:${IMMUTABLE}\`"
+            echo "- digest: \`${DIGEST}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
