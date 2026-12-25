@@ -148,7 +148,7 @@ jobs:
             -e CARGO_TARGET_DIR=/cargo/target \
             -e CARGO_TERM_COLOR=never \
             "rust:${channel}-bookworm" \
-            sh -lc 'set -e
+            sh -c 'set -e
               rustup component add rustfmt >/dev/null
               cargo fmt --check
               cargo test --locked -p gateway-api --test main account_diagnostic_request_should_validate_type_prompt_and_reasoning
