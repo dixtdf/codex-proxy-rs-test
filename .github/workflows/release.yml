@@ -24,6 +24,7 @@ on:
 permissions:
   contents: read
   packages: write
+  issues: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -192,3 +193,19 @@ jobs:
             echo "- \`${IMAGE}:${IMMUTABLE}\`"
             echo "- digest: \`${DIGEST}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Report follow-up failure
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REF: ${{ steps.upstream.outputs.ref }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          body="上游 ${UPSTREAM_REF} 发布后，补丁应用或验证失败，请更新 patches/account-diagnostics.patch。运行记录：${RUN_URL}"
+          existing="$(gh issue list --state open --search 'in:title 补丁无法跟随上游' --json number --jq '.[0].number // empty')"
+          if [ -n "${existing}" ]; then
+            gh issue comment "${existing}" --body "${body}"
+          else
+            gh issue create --title "补丁无法跟随上游 ${UPSTREAM_REF}" --body "${body}"
+          fi
