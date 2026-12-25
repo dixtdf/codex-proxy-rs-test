@@ -64,6 +64,14 @@ services:
 
 官方发布预发布版本时不会自动构建；需要时用手动运行指定该 tag。
 
+### 定时触发兜底
+
+2026-12-25 观察到 `schedule` 事件在 11:39–13:27 UTC 之间没有产生任何运行（小时、3 分钟和 5 分钟间隔均未触发，`push` 触发正常）。工作流保留每小时 `23` 分的 `schedule`，同时在 codex-proxy-rs 主机上加装 systemd 定时器 `codex-proxy-follow.timer`（每小时 `17` 分）调用 `workflow_dispatch`：
+
+- 脚本 `/usr/local/bin/codex-proxy-follow.sh`，单元 `/etc/systemd/system/codex-proxy-follow.service` 与 `/etc/systemd/system/codex-proxy-follow.timer`。
+- 令牌放在 `/etc/codex-proxy-follow/token`（权限 600）。需要 fine-grained PAT，只授予本仓库的 `Actions: Read and write`。
+- 未配置令牌时只写一条 journal 日志，不发任何请求；触发成功返回 HTTP 204。
+
 ## 本地验证补丁
 
 ```sh
