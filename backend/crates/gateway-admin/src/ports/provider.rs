@@ -374,6 +374,19 @@ pub trait ProviderAdmin: Send + Sync {
         input_text: &str,
     ) -> Result<Operation, ProviderAdminError>;
 
+    /// 生成账号级自定义诊断所需的 Provider-owned operation。
+    /// 默认复用普通连接测试，Provider 可以在需要时加入额外的协议字段。
+    async fn custom_diagnostic_operation(
+        &self,
+        upstream_model: &UpstreamModelId,
+        input_text: &str,
+        reasoning_effort: Option<&str>,
+    ) -> Result<Operation, ProviderAdminError> {
+        let _ = reasoning_effort;
+        self.connection_test_operation(upstream_model, input_text)
+            .await
+    }
+
     /// 返回该 Provider 实际持有的 Dashboard 上游身份画像
     fn dashboard_wire_profile(&self) -> Option<DashboardWireProfile>;
 

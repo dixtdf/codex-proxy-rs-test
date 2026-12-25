@@ -71,6 +71,10 @@ where
             get(test_account_connection::<S>),
         )
         .route(
+            "/api/admin/accounts/diagnostics",
+            post(test_account_diagnostic::<S>),
+        )
+        .route(
             "/api/admin/accounts/oauth/start",
             post(start_account_authorization::<S>),
         )
@@ -656,6 +660,37 @@ where
         .test_connection(
             AccountProbeTarget::ConnectionTest(account_id),
             upstream_model,
+        )
+        .await
+        .map_err(map_service_error)?
+        .map(move |event| {
+            let event = AccountConnectionTestEvent::from((event, time));
+            let data = serde_json::to_string(&event.data).unwrap_or_else(|_| "{}".to_owned());
+            Ok(Event::default().data(data))
+        });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn test_account_diagnostic<S>(
+    _auth: AdminAuth,
+    State(state): State<S>,
+    AdminJson(request): AdminJson<AccountDiagnosticRequest>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AdminError>
+where
+    S: SessionState + Send + Sync,
+{
+    let time = crate::time::TimePresenter::new(state.admin_services().timezone());
+    let (account_id, upstream_model, prompt, reasoning_effort, force) =
+        request.into_command().map_err(map_wire_error)?;
+    let stream = state
+        .admin_services()
+        .accounts()
+        .test_connection_with_prompt(
+            AccountProbeTarget::ConnectionTest(account_id),
+            upstream_model,
+            prompt,
+            reasoning_effort,
+            force,
         )
         .await
         .map_err(map_service_error)?

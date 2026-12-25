@@ -1617,6 +1617,7 @@ config 返回 `{ name, plaintextKey }`，仅读取服务端会话绑定的当前
 | `GET` | `/api/admin/accounts/models/catalog` | `accountId` | 读取指定账号的完整 Codex 原生模型目录，返回 `{ modelCount, observedAt, catalog }` |
 | `POST` | `/api/admin/accounts/models/refresh` | `{ accountId }` | 强制拉取最新模型并覆盖缓存，响应结构与模型目录查询相同 |
 | `GET` | `/api/admin/accounts/connection-test` | `accountId`、`modelId` | 通过 SSE 返回实时连接测试事件，不作为业务 Responses 用量记录 |
+| `POST` | `/api/admin/accounts/diagnostics` | `{ accountId, modelId, testType, prompt, reasoningEffort?, force? }` | 在指定账号上执行受控自定义诊断并通过 SSE 返回事件 |
 | `POST` | `/api/admin/accounts/oauth/start` | `{ provider, name, accountId?, outboundProxyId? }` | 为支持登录的 Provider 创建 flow；`accountId` 表示重新授权 |
 | `POST` | `/api/admin/accounts/oauth/complete` | `{ provider, flowId, callbackUrl, settings? }` | 消费 OAuth callback；首次授权可附带账号设置，重新授权保留原设置 |
 
@@ -2053,6 +2054,28 @@ OAuth 等待回调期间允许修改代理。提交时若代理已删除、停�
 - `upstreamStatus` 可单独返回；`upstreamContentType` 和 `upstreamBody` 仅在有可展示的原始响应时返回
 - Antigravity 的 `providerErrorCode` 取 Google ErrorInfo 的 `reason`，`providerErrorType` 取 Google 的 `status`。
   `error` 优先展示可安全返回的上游消息，缺失时使用网关提示。验证链接不随连接测试返回
+
+### 账号自定义诊断 SSE
+
+`POST /api/admin/accounts/diagnostics` 只接受管理端鉴权，用于在指定账号上执行 Dubias、TraceOne 或鹈鹕智测提示词。
+请求体如下：
+
+```json
+{
+  "accountId": "acct_1",
+  "modelId": "gpt-5.4",
+  "testType": "traceone",
+  "prompt": "...",
+  "reasoningEffort": "high",
+  "force": false
+}
+```
+
+`testType` 只能是 `dubias`、`traceone` 或 `pelican`。`prompt` 必须为非空文本且不超过 64 KiB，
+`reasoningEffort` 可选值为 `none`、`low`、`medium`、`high` 或 `xhigh`。服务端把请求绑定到
+`accountId` 对应的 `AccountProbeTarget::ConnectionTest`，不会经过普通账号池，也不会失败后切换其他账号。
+默认拒绝禁用账号和凭据不可用账号。`force=true` 仅用于管理员主动排查此类账号，仍会消耗真实上游额度。
+OpenAI 请求保持 `stream=true` 和 `store=false`，响应沿用连接测试 SSE 事件格式。
 
 ### 后台导入任务
 

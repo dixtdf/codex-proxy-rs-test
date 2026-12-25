@@ -1324,6 +1324,52 @@ async fn openai_admin_provider_projects_cached_quota_models_and_canonical_export
         encoded.body().get("stream").and_then(Value::as_bool),
         Some(true)
     );
+    assert_eq!(
+        encoded.body().get("store").and_then(Value::as_bool),
+        Some(false)
+    );
+
+    let diagnostic = admin
+        .custom_diagnostic_operation(
+            &UpstreamModelId::new("gpt-5.4").expect("upstream model"),
+            "diagnostic prompt",
+            Some("high"),
+        )
+        .await
+        .expect("custom diagnostic operation");
+    let Operation::Generate(request) = diagnostic else {
+        panic!("custom diagnostic must be a generate operation");
+    };
+    let encoded = provider_openai::encode_generate_request(&request, "gpt-5.4", None)
+        .expect("custom OpenAI request");
+    assert_eq!(
+        encoded
+            .body()
+            .get("input")
+            .and_then(Value::as_array)
+            .and_then(|input| {
+                input
+                    .first()?
+                    .get("content")?
+                    .as_array()?
+                    .first()?
+                    .get("text")?
+                    .as_str()
+            }),
+        Some("diagnostic prompt")
+    );
+    assert_eq!(
+        encoded
+            .body()
+            .get("reasoning")
+            .and_then(|reasoning| reasoning.get("effort"))
+            .and_then(Value::as_str),
+        Some("high")
+    );
+    assert_eq!(
+        encoded.body().get("store").and_then(Value::as_bool),
+        Some(false)
+    );
 
     let account_id = account.id().clone();
     let quota = admin

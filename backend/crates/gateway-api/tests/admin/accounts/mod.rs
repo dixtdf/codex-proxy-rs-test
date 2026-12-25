@@ -649,10 +649,11 @@ mod actions {
     };
     use gateway_api::admin::accounts::{
         AccountActionRequest, AccountConnectionTestEvent, AccountDeletionData,
-        AccountDeletionRequest, AccountExportData, AccountExportQuery, AccountIdQuery,
-        AccountImportData, AccountImportRequest, AccountMutationData, AccountRefreshRequest,
-        AccountResetCreditConsumeRequest, AccountTestQuery, CompleteAccountAuthorizationRequest,
-        StartAccountAuthorizationRequest, UpdateAccountRequest,
+        AccountDeletionRequest, AccountDiagnosticRequest, AccountExportData, AccountExportQuery,
+        AccountIdQuery, AccountImportData, AccountImportRequest, AccountMutationData,
+        AccountRefreshRequest, AccountResetCreditConsumeRequest, AccountTestQuery,
+        CompleteAccountAuthorizationRequest, StartAccountAuthorizationRequest,
+        UpdateAccountRequest,
     };
     use gateway_core::{
         account::ProviderAccountId, engine::probe::AccountProbeErrorSource,
@@ -711,6 +712,61 @@ mod actions {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn account_diagnostic_request_should_validate_type_prompt_and_reasoning() {
+        let request: AccountDiagnosticRequest = serde_json::from_value(json!({
+            "accountId": "acct_1",
+            "modelId": "gpt-5.4",
+            "testType": "traceone",
+            "prompt": "return the diagnostic payload",
+            "reasoningEffort": "high"
+        }))
+        .expect("decode diagnostic request");
+        let (account, model, prompt, effort, force) =
+            request.into_command().expect("valid diagnostic request");
+        assert_eq!(account.as_str(), "acct_1");
+        assert_eq!(model.as_str(), "gpt-5.4");
+        assert_eq!(prompt, "return the diagnostic payload");
+        assert_eq!(effort.as_deref(), Some("high"));
+        assert!(!force);
+
+        for value in [
+            json!({
+                "accountId": "acct_1",
+                "modelId": "gpt-5.4",
+                "testType": "unknown",
+                "prompt": "test"
+            }),
+            json!({
+                "accountId": "acct_1",
+                "modelId": "gpt-5.4",
+                "testType": "dubias",
+                "prompt": "test",
+                "reasoningEffort": "invalid"
+            }),
+            json!({
+                "accountId": "acct_1",
+                "modelId": "gpt-5.4",
+                "testType": "pelican",
+                "prompt": ""
+            }),
+        ] {
+            let request: AccountDiagnosticRequest =
+                serde_json::from_value(value).expect("decode diagnostic request");
+            assert!(request.into_command().is_err());
+        }
+
+        let oversized = AccountDiagnosticRequest {
+            account_id: "acct_1".to_owned(),
+            model_id: "gpt-5.4".to_owned(),
+            test_type: "dubias".to_owned(),
+            prompt: "x".repeat(64 * 1024 + 1),
+            reasoning_effort: None,
+            force: false,
+        };
+        assert!(oversized.into_command().is_err());
     }
 
     #[test]

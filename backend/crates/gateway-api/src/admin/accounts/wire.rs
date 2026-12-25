@@ -754,6 +754,64 @@ pub struct AccountTestQuery {
     pub model_id: String,
 }
 
+/// 指定账号的自定义诊断请求。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountDiagnosticRequest {
+    pub account_id: String,
+    pub model_id: String,
+    pub test_type: String,
+    pub prompt: String,
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+impl AccountDiagnosticRequest {
+    pub fn into_command(
+        self,
+    ) -> Result<
+        (
+            ProviderAccountId,
+            UpstreamModelId,
+            String,
+            Option<String>,
+            bool,
+        ),
+        WireValidationError,
+    > {
+        require_account_id(&self.account_id, "accountId")?;
+        if self.model_id.trim().is_empty() || self.model_id.chars().any(char::is_control) {
+            return Err(WireValidationError::new("modelId"));
+        }
+        if !matches!(self.test_type.as_str(), "dubias" | "traceone" | "pelican") {
+            return Err(WireValidationError::new("testType"));
+        }
+        if self.prompt.trim().is_empty()
+            || self.prompt.len() > 64 * 1024
+            || self.prompt.chars().any(|ch| ch == '\0')
+        {
+            return Err(WireValidationError::new("prompt"));
+        }
+        if let Some(effort) = &self.reasoning_effort
+            && !matches!(
+                effort.as_str(),
+                "none" | "low" | "medium" | "high" | "xhigh"
+            )
+        {
+            return Err(WireValidationError::new("reasoningEffort"));
+        }
+        Ok((
+            ProviderAccountId::new(self.account_id)
+                .map_err(|_| WireValidationError::new("accountId"))?,
+            UpstreamModelId::new(self.model_id).map_err(|_| WireValidationError::new("modelId"))?,
+            self.prompt,
+            self.reasoning_effort,
+            self.force,
+        ))
+    }
+}
+
 impl AccountTestQuery {
     pub fn validate(&self) -> Result<(), WireValidationError> {
         require_account_id(&self.account_id, "accountId")?;

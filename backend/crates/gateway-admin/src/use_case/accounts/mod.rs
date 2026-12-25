@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use futures::StreamExt as _;
 use gateway_core::{
-    account::{ProviderAccountId, duty::ScheduleDuty},
+    account::{CredentialState, ProviderAccountId, duty::ScheduleDuty},
     engine::probe::{AccountProbe, AccountProbeRequest, AccountProbeTarget},
     routing::{ProviderKind, UpstreamModelId},
     runtime::SnapshotControl,
@@ -210,6 +210,17 @@ pub trait AccountsService: Send + Sync {
         target: AccountProbeTarget,
         upstream_model: UpstreamModelId,
     ) -> Result<AccountConnectionTestEventStream, AdminError>;
+
+    async fn test_connection_with_prompt(
+        &self,
+        _target: AccountProbeTarget,
+        _upstream_model: UpstreamModelId,
+        _input_text: String,
+        _reasoning_effort: Option<String>,
+        _force: bool,
+    ) -> Result<AccountConnectionTestEventStream, AdminError> {
+        Err(AdminError::invalid("该服务不支持自定义账号诊断"))
+    }
 }
 
 pub(crate) struct DefaultAccountsService {
@@ -1414,11 +1425,37 @@ impl AccountsService for DefaultAccountsService {
         target: AccountProbeTarget,
         upstream_model: UpstreamModelId,
     ) -> Result<AccountConnectionTestEventStream, AdminError> {
+        self.test_connection_with_prompt(
+            target,
+            upstream_model,
+            CONNECTION_TEST_INPUT.to_owned(),
+            None,
+            true,
+        )
+        .await
+    }
+
+    async fn test_connection_with_prompt(
+        &self,
+        target: AccountProbeTarget,
+        upstream_model: UpstreamModelId,
+        input_text: String,
+        reasoning_effort: Option<String>,
+        force: bool,
+    ) -> Result<AccountConnectionTestEventStream, AdminError> {
         let (stored, provider) = self.provider_for_account(target.account_id()).await?;
         let account = stored.account;
+        if !force {
+            if !account.enabled {
+                return Err(AdminError::invalid("账号已禁用，诊断请求已拒绝"));
+            }
+            if !matches!(account.credential_state, CredentialState::Ready) {
+                return Err(AdminError::invalid("账号凭据当前不可用，诊断请求已拒绝"));
+            }
+        }
         let model = upstream_model.as_str().to_owned();
         let operation = provider
-            .connection_test_operation(&upstream_model, CONNECTION_TEST_INPUT)
+            .custom_diagnostic_operation(&upstream_model, &input_text, reasoning_effort.as_deref())
             .await
             .map_err(|error| map_provider_error(error, "provider connection test"))?;
         let initial = vec![
@@ -1427,7 +1464,7 @@ impl AccountsService for DefaultAccountsService {
             },
             AccountConnectionTestEvent::Request {
                 model,
-                input_text: CONNECTION_TEST_INPUT.to_owned(),
+                input_text,
                 stream: true,
                 store: false,
             },
