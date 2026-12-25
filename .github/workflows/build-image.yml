@@ -1,33 +1,18 @@
 name: Release
 
 on:
-  schedule:
-    # 每小时检查一次官方最新正式 Release
-    - cron: "23 * * * *"
   push:
     branches: [main]
-    paths:
-      - "patches/**"
-      - ".github/workflows/**"
+  schedule:
+    # 每小时检查一次官方最新正式 Release
+    - cron: '17 * * * *'
   workflow_dispatch:
-    inputs:
-      ref:
-        description: "上游 tag（留空则使用最新正式 Release）"
-        required: false
-        default: ""
-      force:
-        description: "镜像已存在时仍然重建"
-        type: boolean
-        required: false
-        default: false
 
 permissions:
   contents: read
-  packages: write
-  issues: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: official-release
   cancel-in-progress: false
 
 env:
@@ -38,6 +23,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+      issues: write
     steps:
       - name: Checkout enhancements
         uses: actions/checkout@v4
@@ -46,26 +35,12 @@ jobs:
         id: upstream
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
-          if [ -n "${INPUT_REF}" ]; then
-            ref="${INPUT_REF}"
-          else
-            ref="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name)"
-          fi
-          case "${ref}" in
-            v[0-9]*|[0-9]*) ;;
-            *) echo "只支持上游版本 tag，收到: ${ref}" >&2; exit 1 ;;
-          esac
-          sha="$(git ls-remote "https://github.com/${UPSTREAM_REPO}.git" "refs/tags/${ref}^{}" | cut -f1)"
-          if [ -z "${sha}" ]; then
-            sha="$(git ls-remote "https://github.com/${UPSTREAM_REPO}.git" "refs/tags/${ref}" | cut -f1)"
-          fi
-          if [ -z "${sha}" ]; then
-            echo "上游不存在 tag: ${ref}" >&2
-            exit 1
-          fi
+          ref="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name)"
+          [[ "${ref}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sha="$(gh api "repos/${UPSTREAM_REPO}/commits/${ref}" --jq .sha)"
+          [[ "${sha}" =~ ^[0-9a-f]{40}$ ]]
           patch_sha="$(cat patches/*.patch | sha256sum | cut -c1-12)"
           {
             echo "ref=${ref}"
@@ -112,10 +87,9 @@ jobs:
         id: published
         env:
           IMMUTABLE: ${{ steps.upstream.outputs.immutable }}
-          FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
-          if [ "${FORCE}" != "true" ] && docker manifest inspect "${IMAGE}:${IMMUTABLE}" >/dev/null 2>&1; then
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ] && docker manifest inspect "${IMAGE}:${IMMUTABLE}" >/dev/null 2>&1; then
             echo "exists=true" >> "${GITHUB_OUTPUT}"
             echo "镜像 ${IMAGE}:${IMMUTABLE} 已存在，跳过验证和构建。" >> "${GITHUB_STEP_SUMMARY}"
           else
